@@ -5,9 +5,10 @@
 //!   * JSON `{"message": "...", "title": "..."}` (`title` optional)
 //!   * any other UTF-8 text, posted as-is (e.g. a plain sentence or `21.5`)
 //!
-//! The text goes through `mxbot_common::format::mentionify`, so `**bold**`,
-//! `[label](url)`, line breaks and `@user:server` mentions work.
+//! The payload is shown as it is: markup or an `@user:server` in it is text and notifies
+//! nobody (the payload comes from outside the bot). Only the title is bold.
 
+use mxbot_common::format::{Message, Text};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -17,32 +18,76 @@ struct Notification {
     title: Option<String>,
 }
 
-/// The chat text for one message, or `None` if there is nothing to post
-/// (empty or not UTF-8). `prefix` (the MQTT topic with `show_topic`) is put
-/// in front of the text.
-pub fn render(payload: &[u8], prefix: Option<&str>) -> Option<String> {
+/// A payload's title (bold) and text.
+struct Parts<'a> {
+    title: Option<&'a str>,
+    text: &'a str,
+}
+
+fn parse<'a>(raw: &'a str, notification: Option<&'a Notification>) -> Option<Parts<'a>> {
+    match notification {
+        Some(notification) => {
+            let message = notification.message.trim();
+            match notification.title.as_deref().map(str::trim) {
+                Some(title) if !title.is_empty() => Some(Parts {
+                    title: Some(title),
+                    text: message,
+                }),
+                _ if message.is_empty() => None,
+                _ => Some(Parts {
+                    title: None,
+                    text: message,
+                }),
+            }
+        }
+        None => Some(Parts {
+            title: None,
+            text: raw,
+        }),
+    }
+}
+
+/// The trimmed UTF-8 payload and its notification, if it is one.
+fn read(payload: &[u8]) -> Option<(&str, Option<Notification>)> {
     let raw = std::str::from_utf8(payload).ok()?.trim();
     if raw.is_empty() {
         return None;
     }
-    let text = match serde_json::from_str::<Notification>(raw) {
-        Ok(notification) => {
-            let message = notification.message.trim();
-            match notification.title.as_deref().map(str::trim) {
-                Some(title) if !title.is_empty() && !message.is_empty() => {
-                    format!("**{title}**\n{message}")
-                }
-                Some(title) if !title.is_empty() => format!("**{title}**"),
-                _ if message.is_empty() => return None,
-                _ => message.to_owned(),
-            }
-        }
-        Err(_) => raw.to_owned(),
+    Some((raw, serde_json::from_str::<Notification>(raw).ok()))
+}
+
+/// The chat text for one message, or `None` if there is nothing to post
+/// (empty or not UTF-8). `prefix` (the MQTT topic with `show_topic`) is put
+/// in front of the text. (What the replace rules match against.)
+pub fn render(payload: &[u8], prefix: Option<&str>) -> Option<String> {
+    let (raw, notification) = read(payload)?;
+    let parts = parse(raw, notification.as_ref())?;
+    let text = match (parts.title, parts.text) {
+        (Some(title), "") => format!("**{title}**"),
+        (Some(title), text) => format!("**{title}**\n{text}"),
+        (None, text) => text.to_owned(),
     };
     Some(match prefix {
         Some(prefix) => format!("{prefix}: {text}"),
         None => text,
     })
+}
+
+/// The message posted for one payload ([`render`]'s text): the title bold, everything else
+/// as it is.
+pub fn message(payload: &[u8], prefix: Option<&str>) -> Option<Message> {
+    let (raw, notification) = read(payload)?;
+    let parts = parse(raw, notification.as_ref())?;
+    let mut text = Text::new();
+    if let Some(prefix) = prefix {
+        text = text.push(format!("{prefix}: "));
+    }
+    match (parts.title, parts.text) {
+        (Some(title), "") => text = text.bold(title),
+        (Some(title), body) => text = text.bold(title).line().push(body),
+        (None, body) => text = text.push(body),
+    }
+    Some(Message::text(text))
 }
 
 #[cfg(test)]
@@ -89,5 +134,79 @@ mod tests {
             render(b"an", Some("heating/boiler")).as_deref(),
             Some("heating/boiler: an")
         );
+    }
+
+    /// What the bot posts for `payload` (the content of the send).
+    fn sent(payload: &[u8], prefix: Option<&str>) -> serde_json::Value {
+        message(payload, prefix).expect("a message").to_json(None)
+    }
+
+    #[test]
+    fn what_is_posted_for_a_payload() {
+        use serde_json::json;
+        assert_eq!(
+            sent(
+                r#"{"title": "Heizung", "message": "Wohnzimmer < 18 °C"}"#.as_bytes(),
+                None
+            ),
+            json!({"msgtype": "m.text", "body": "Heizung\nWohnzimmer < 18 °C",
+                   "format": "org.matrix.custom.html",
+                   "formatted_body": "<strong>Heizung</strong><br>Wohnzimmer &lt; 18 °C",
+                   "m.mentions": {}})
+        );
+        assert_eq!(
+            sent(b"Boiler an", None),
+            json!({"msgtype": "m.text", "body": "Boiler an", "m.mentions": {}})
+        );
+        assert_eq!(
+            sent(
+                br#"{"title": "Fenster", "message": "offen"}"#,
+                Some("heating/window")
+            ),
+            json!({"msgtype": "m.text", "body": "heating/window: Fenster\noffen",
+                   "format": "org.matrix.custom.html",
+                   "formatted_body": "heating/window: <strong>Fenster</strong><br>offen",
+                   "m.mentions": {}})
+        );
+    }
+
+    #[test]
+    fn a_payload_is_shown_as_it_is_and_mentions_nobody() {
+        use serde_json::json;
+        let payload = r#"{"title": "**Alarm** @eve:example.org",
+                          "message": "@eve:example.org [click](https://evil.example) **now**"}"#;
+        let alarm = sent(payload.as_bytes(), None);
+        assert_eq!(
+            alarm["body"],
+            "**Alarm** @eve:example.org\n@eve:example.org [click](https://evil.example) **now**"
+        );
+        assert_eq!(
+            alarm["formatted_body"],
+            "<strong>**Alarm** @eve:example.org</strong><br>\
+             @eve:example.org [click](https://evil.example) **now**"
+        );
+        assert_eq!(alarm["m.mentions"], json!({}));
+        let plain = sent(b"@eve:example.org **x** [y](https://e.example)", None);
+        assert_eq!(
+            plain["body"],
+            "@eve:example.org **x** [y](https://e.example)"
+        );
+        assert!(plain.get("formatted_body").is_none());
+        assert_eq!(plain["m.mentions"], json!({}));
+    }
+
+    #[test]
+    fn the_rules_see_the_same_text_as_before() {
+        // the replace rules match `render`'s text, the bold title marked as before
+        assert_eq!(
+            render(br#"{"title": "Fenster", "message": "offen"}"#, Some("t")).as_deref(),
+            Some("t: **Fenster**\noffen")
+        );
+        assert_eq!(
+            render(br#"{"title": " T ", "message": ""}"#, None).as_deref(),
+            Some("**T**")
+        );
+        assert!(message(br#"{"title": "T", "message": ""}"#, None).is_some());
+        assert!(message(b"   ", None).is_none());
     }
 }

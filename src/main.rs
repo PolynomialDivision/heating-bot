@@ -17,18 +17,16 @@ use std::{
 use anyhow::{bail, Result};
 use mxbot_common::{
     admin::Dispatch,
-    format::mentionify,
+    format::Message,
     matrix_sdk::{
         deserialized_responses::EncryptionInfo,
         ruma::{
-            events::room::message::{
-                MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
-            },
+            events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
             OwnedEventId, OwnedRoomId,
         },
         Room, RoomState,
     },
-    send::send_with_retry,
+    send::{self, SendKey},
     supervise::{report, supervise, Alive},
     Bot,
 };
@@ -147,12 +145,15 @@ impl Forwarder {
             Source::Mqtt(topic) if self.heating.show_topic => Some(topic.as_str()),
             _ => None,
         };
-        let Some(text) = message::render(&incoming.payload, prefix) else {
+        let (Some(text), Some(message)) = (
+            message::render(&incoming.payload, prefix),
+            message::message(&incoming.payload, prefix),
+        ) else {
             warn!(%source, "Skipping empty or non-UTF-8 message");
             return;
         };
         let posted = match self.room() {
-            Some(room) => match send_with_retry(&room, mentionify(&text)).await {
+            Some(room) => match send::post(&room, &message, &SendKey::fresh()).await {
                 Ok(event_id) => {
                     info!(%source, %event_id, "Posted message");
                     self.posts.ok();
@@ -238,14 +239,15 @@ async fn delete(room: &Room, event_id: &str) -> bool {
     let Ok(event_id) = OwnedEventId::try_from(event_id) else {
         return true;
     };
-    match room.redact(&event_id, None, None).await {
+    // one transaction ID per message: a try after a lost answer is the same redaction
+    let key = SendKey::new("heating:delete", &event_id);
+    match send::redact(room, &event_id, None, &key).await {
         Ok(_) => {
             info!(%event_id, "Deleted the message it replaces");
             true
         }
         Err(e) => {
-            let e = mxbot_common::matrix_sdk::Error::from(e);
-            let (transient, _) = mxbot_common::send::classify_error(&e);
+            let (transient, _) = send::classify_error(&e);
             if transient {
                 warn!(%event_id, "Could not delete an old message, trying again later: {e}");
             } else {
@@ -280,14 +282,17 @@ fn install_message_handler(bot: &Bot, room_id: OwnedRoomId, status: SharedStatus
                     return;
                 };
                 if text.body.trim() == "!heating status" {
-                    let reply = status_text(&status.lock().expect("status lock poisoned"));
-                    room.send(RoomMessageEventContent::notice_plain(reply))
-                        .await
-                        .ok();
+                    let reply = status_message(&status.lock().expect("status lock poisoned"));
+                    send::post(&room, &reply, &SendKey::fresh()).await.ok();
                 }
             }
         },
     );
+}
+
+/// The answer to `!heating status`.
+fn status_message(status: &Status) -> Message {
+    Message::plain(status_text(status)).notice()
 }
 
 fn status_text(status: &Status) -> String {
@@ -340,5 +345,15 @@ mod tests {
         assert!(text.contains("3 received, 2 posted, 1 failed"));
         assert!(text.contains("0 min ago"));
         assert!(text.contains("One message per place: 2 in the chat"));
+    }
+
+    #[test]
+    fn the_status_is_a_plain_notice() {
+        // as `RoomMessageEventContent::notice_plain(status_text(..))` before, `m.mentions` added
+        let status = Status::default();
+        assert_eq!(
+            status_message(&status).to_json(None),
+            serde_json::json!({"msgtype": "m.notice", "body": status_text(&status), "m.mentions": {}})
+        );
     }
 }
