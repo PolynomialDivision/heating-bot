@@ -84,12 +84,18 @@ pub struct Shown {
 pub struct Slots {
     #[serde(default)]
     places: BTreeMap<String, Shown>,
+    /// Replaced or expired messages whose deletion has not gone through yet (the homeserver
+    /// was down, say): tried again until it does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    to_delete: Vec<String>,
 }
 
 impl Slots {
-    /// `shown` now shows `place`; the message it replaces, if any.
+    /// `shown` now shows `place`; the message it replaces, if any (it is to delete).
     pub fn show(&mut self, place: String, shown: Shown) -> Option<String> {
-        self.places.insert(place, shown).map(|old| old.event_id)
+        let old = self.places.insert(place, shown).map(|old| old.event_id)?;
+        self.to_delete.push(old.clone());
+        Some(old)
     }
 
     /// Messages whose time ran out by `now`: forgotten and returned.
@@ -101,15 +107,27 @@ impl Slots {
             .filter(|(_, shown)| shown.expires_at.is_some_and(|at| at <= now))
             .map(|(place, _)| place.clone())
             .collect();
-        expired
+        let expired: Vec<String> = expired
             .into_iter()
             .filter_map(|place| self.places.remove(&place))
             .map(|shown| shown.event_id)
-            .collect()
+            .collect();
+        self.to_delete.extend(expired.iter().cloned());
+        expired
     }
 
     pub fn len(&self) -> usize {
         self.places.len()
+    }
+
+    /// The replaced and expired messages not deleted yet, oldest first.
+    pub fn to_delete(&self) -> Vec<String> {
+        self.to_delete.clone()
+    }
+
+    /// `event_id` is deleted (or gone already): it no longer needs deleting.
+    pub fn deleted(&mut self, event_id: &str) {
+        self.to_delete.retain(|id| id != event_id);
     }
 }
 
@@ -186,6 +204,27 @@ mod tests {
         // What is kept reads back after a restart.
         let stored = serde_json::to_string(&slots).unwrap();
         assert_eq!(serde_json::from_str::<Slots>(&stored).unwrap(), slots);
+    }
+
+    #[test]
+    fn a_message_is_remembered_until_it_is_deleted() {
+        let mut slots = Slots::default();
+        let shown = |id: &str, expires_at| Shown {
+            event_id: id.into(),
+            expires_at,
+        };
+        slots.show("2nd".into(), shown("$open", None));
+        slots.show("2nd".into(), shown("$closed", Some(100)));
+        // the open one is replaced: until its deletion went through, it is still to delete
+        assert_eq!(slots.to_delete(), ["$open"]);
+        let expired = slots.take_expired(UNIX_EPOCH + Duration::from_secs(100));
+        assert_eq!(expired, ["$closed"]);
+        assert_eq!(slots.to_delete(), ["$open", "$closed"]);
+        // the homeserver was down: after a restart they are still to delete
+        let stored: Slots = serde_json::from_str(&serde_json::to_string(&slots).unwrap()).unwrap();
+        assert_eq!(stored.to_delete(), ["$open", "$closed"]);
+        slots.deleted("$open");
+        assert_eq!(slots.to_delete(), ["$closed"]);
     }
 
     #[test]

@@ -193,24 +193,31 @@ impl Forwarder {
             event_id: event_id.to_string(),
             expires_at: rules.expires_at(text, SystemTime::now()),
         };
-        if let Some(old) = self.slots.show(place, shown) {
-            delete(room, &old).await;
+        self.slots.show(place, shown);
+        self.delete_pending(room).await;
+        self.save().await;
+    }
+
+    /// Delete the all-clear messages whose time ran out, and what could not be deleted before.
+    async fn expire(&mut self) {
+        let expired = self.slots.take_expired(SystemTime::now());
+        if expired.is_empty() && self.slots.to_delete().is_empty() {
+            return;
+        }
+        if let Some(room) = self.room() {
+            self.delete_pending(&room).await;
         }
         self.save().await;
     }
 
-    /// Delete the all-clear messages whose time ran out.
-    async fn expire(&mut self) {
-        let expired = self.slots.take_expired(SystemTime::now());
-        if expired.is_empty() {
-            return;
-        }
-        if let Some(room) = self.room() {
-            for event_id in &expired {
-                delete(&room, event_id).await;
+    /// Delete the messages still to delete; each stays in the list until its deletion went
+    /// through, and is tried again at the next expiry check.
+    async fn delete_pending(&mut self, room: &Room) {
+        for event_id in self.slots.to_delete() {
+            if delete(room, &event_id).await {
+                self.slots.deleted(&event_id);
             }
         }
-        self.save().await;
     }
 
     async fn save(&self) {
@@ -225,14 +232,27 @@ impl Forwarder {
     }
 }
 
-/// Delete one of the bot's messages; one that is gone already is fine.
-async fn delete(room: &Room, event_id: &str) {
+/// Delete one of the bot's messages: whether it is done with (deleted, gone already, or
+/// refused for good). A failure the server may get over is not: it is tried again later.
+async fn delete(room: &Room, event_id: &str) -> bool {
     let Ok(event_id) = OwnedEventId::try_from(event_id) else {
-        return;
+        return true;
     };
     match room.redact(&event_id, None, None).await {
-        Ok(_) => info!(%event_id, "Deleted the message it replaces"),
-        Err(e) => warn!(%event_id, "Could not delete an old message: {e}"),
+        Ok(_) => {
+            info!(%event_id, "Deleted the message it replaces");
+            true
+        }
+        Err(e) => {
+            let e = mxbot_common::matrix_sdk::Error::from(e);
+            let (transient, _) = mxbot_common::send::classify_error(&e);
+            if transient {
+                warn!(%event_id, "Could not delete an old message, trying again later: {e}");
+            } else {
+                warn!(%event_id, "Could not delete an old message: {e}");
+            }
+            !transient
+        }
     }
 }
 
