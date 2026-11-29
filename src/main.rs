@@ -504,4 +504,230 @@ mod tests {
         assert_eq!(sends[1]["body"], "Heating off: window open");
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    // ── What reaches `!heating status` ──────────────────────────────────────
+
+    use mxbot_common::{
+        matrix_sdk::ruma::{
+            event_id, events::AnySyncTimelineEvent, serde::Raw, user_id,
+            MilliSecondsSinceUnixEpoch, UserId,
+        },
+        testing::{sdk_test, security, Homeserver},
+    };
+
+    const HOUSE: &str = "!heating:example.org";
+    const ELSEWHERE: &str = "!elsewhere:example.org";
+    const ADMIN_DM: &str = "!admin-dm:example.org";
+    const ADMIN: &str = "@admin:example.org";
+
+    /// One sync answered with `build`'s rooms (a token of its own each time).
+    async fn sync_with(
+        server: &Homeserver,
+        bot: &Bot,
+        build: impl FnOnce(&mut sdk_test::SyncResponseBuilder),
+    ) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut builder = sdk_test::SyncResponseBuilder::new();
+        build(&mut builder);
+        let mut response = builder.build_json_sync_response();
+        response["next_batch"] = format!(
+            "heating-test-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+        .into();
+        let _answer = Mock::given(matchers::method("GET"))
+            .and(matchers::path_regex(r"/sync$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount_as_scoped(server.server().server())
+            .await;
+        bot.client.sync_once(Default::default()).await.unwrap();
+    }
+
+    /// The bot started, in its room, another room and an admin's direct chat, answering
+    /// `!heating status` as `main` does.
+    async fn heating_bot(server: &Homeserver, store: &std::path::Path) -> Bot {
+        let bot = server
+            .start_bot(
+                store,
+                &security(
+                    "admin_users = [\"@admin:example.org\"]\n[admin_dm]\nrequire_encryption = false",
+                ),
+            )
+            .await
+            .unwrap();
+        let (house, elsewhere, dm) = (
+            RoomId::parse(HOUSE).unwrap(),
+            RoomId::parse(ELSEWHERE).unwrap(),
+            RoomId::parse(ADMIN_DM).unwrap(),
+        );
+        let admin = UserId::parse(ADMIN).unwrap();
+        let members = sdk_test::event_factory::EventFactory::new().room(&dm);
+        sync_with(server, &bot, |builder| {
+            builder
+                .add_joined_room(sdk_test::JoinedRoomBuilder::new(&house))
+                .add_joined_room(sdk_test::JoinedRoomBuilder::new(&elsewhere))
+                .add_joined_room(
+                    sdk_test::JoinedRoomBuilder::new(&dm)
+                        .add_state_event(members.member(&bot.user_id).into_raw_sync_state())
+                        .add_state_event(members.member(&admin).into_raw_sync_state())
+                        .set_joined_members_count(2),
+                )
+                .add_global_account_data(members.direct().add_user(admin.clone(), dm.clone()));
+        })
+        .await;
+        for (verb, path) in [
+            ("GET", r"/state/m\.room\.encryption"),
+            ("PUT", r"/send/m\.room\.message/"),
+        ] {
+            let answer = if verb == "GET" {
+                ResponseTemplate::new(404).set_body_json(
+                    serde_json::json!({"errcode": "M_NOT_FOUND", "error": "no encryption"}),
+                )
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"event_id": "$answer"}))
+            };
+            Mock::given(matchers::method(verb))
+                .and(matchers::path_regex(path))
+                .respond_with(answer)
+                .mount(server.server().server())
+                .await;
+        }
+        let status: SharedStatus = Arc::new(Mutex::new(Status::default()));
+        install_message_handler(&bot, house, status);
+        bot
+    }
+
+    /// `events` in `room`, one sync, handled.
+    async fn deliver(
+        server: &Homeserver,
+        bot: &Bot,
+        room: &str,
+        events: Vec<Raw<AnySyncTimelineEvent>>,
+    ) {
+        let room = RoomId::parse(room).unwrap();
+        sync_with(server, bot, |builder| {
+            builder
+                .add_joined_room(sdk_test::JoinedRoomBuilder::new(&room).add_timeline_bulk(events));
+        })
+        .await;
+    }
+
+    fn from(room: &str, sender: &UserId) -> sdk_test::event_factory::EventFactory {
+        sdk_test::event_factory::EventFactory::new()
+            .room(RoomId::parse(room).unwrap())
+            .sender(sender)
+            .server_ts(u64::from(MilliSecondsSinceUnixEpoch::now().0))
+    }
+
+    /// The rooms and first lines of what the bot answered.
+    async fn answers(server: &Homeserver) -> Vec<(String, String)> {
+        server
+            .requests_to("/send/m.room.message/")
+            .await
+            .iter()
+            .map(|request| {
+                let room = request
+                    .url
+                    .path()
+                    .split('/')
+                    .nth(5)
+                    .unwrap_or_default()
+                    .to_owned();
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let first = body["body"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                (room, first)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn what_status_is_answered_and_what_not() {
+        let server = Homeserver::new().await;
+        let store = std::env::temp_dir().join(format!("heating-inbound-{}", TransactionId::new()));
+        let bot = heating_bot(&server, &store).await;
+        let alice = user_id!("@alice:example.org");
+        let (house, two_days_ago) = (
+            from(HOUSE, alice),
+            from(HOUSE, alice)
+                .server_ts(u64::from(MilliSecondsSinceUnixEpoch::now().0) - 2 * 24 * 3600 * 1000),
+        );
+        deliver(
+            &server,
+            &bot,
+            HOUSE,
+            vec![
+                house.text_msg("!heating status").event_id(event_id!("$asked")).into_raw_sync(),
+                from(HOUSE, &bot.user_id).text_msg("!heating status").event_id(event_id!("$own")).into_raw_sync(),
+                two_days_ago.text_msg("!heating status").event_id(event_id!("$old")).into_raw_sync(),
+                house
+                    .text_msg("* !heating status")
+                    .edit(
+                        event_id!("$asked"),
+                        mxbot_common::matrix_sdk::ruma::events::room::message::RoomMessageEventContentWithoutRelation::text_plain("!heating status"),
+                    )
+                    .event_id(event_id!("$edit"))
+                    .into_raw_sync(),
+                house.reaction(event_id!("$asked"), "👍").event_id(event_id!("$tap")).into_raw_sync(),
+                house.redaction(event_id!("$tap")).event_id(event_id!("$untap")).into_raw_sync(),
+                house.text_msg("!heating status please").event_id(event_id!("$more")).into_raw_sync(),
+                house
+                    .text_msg("> <@bob:example.org> !heating status\n\n!heating status")
+                    .event_id(event_id!("$reply"))
+                    .into_raw_sync(),
+                house.text_msg("!Heating status").event_id(event_id!("$case")).into_raw_sync(),
+                house.notice("!heating status").event_id(event_id!("$notice")).into_raw_sync(),
+                house.text_msg("!heating").event_id(event_id!("$bare")).into_raw_sync(),
+            ],
+        )
+        .await;
+        deliver(
+            &server,
+            &bot,
+            ELSEWHERE,
+            vec![from(ELSEWHERE, alice)
+                .text_msg("!heating status")
+                .event_id(event_id!("$else"))
+                .into_raw_sync()],
+        )
+        .await;
+        let admin = UserId::parse(ADMIN).unwrap();
+        deliver(
+            &server,
+            &bot,
+            ADMIN_DM,
+            vec![
+                from(ADMIN_DM, &admin)
+                    .text_msg("!heating status")
+                    .event_id(event_id!("$dm"))
+                    .into_raw_sync(),
+                from(ADMIN_DM, &admin)
+                    .text_msg("!admin status")
+                    .event_id(event_id!("$console"))
+                    .into_raw_sync(),
+                from(ADMIN_DM, alice)
+                    .text_msg("!heating status")
+                    .event_id(event_id!("$intruder"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+        assert_eq!(
+            answers(&server).await,
+            [
+                (HOUSE.to_owned(), "🔥 heating-bot".to_owned()),
+                (HOUSE.to_owned(), "🔥 heating-bot".to_owned()),
+                (ADMIN_DM.to_owned(), "🔥 heating-bot".to_owned()),
+                (ADMIN_DM.to_owned(), "🤖 test-bot 0.0.0".to_owned()),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(store);
+    }
 }
