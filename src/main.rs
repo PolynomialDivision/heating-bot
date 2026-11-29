@@ -16,14 +16,11 @@ use std::{
 
 use anyhow::{bail, Result};
 use mxbot_common::{
-    admin::Dispatch,
+    command::{Commands, Spec},
+    dispatch::{Command, Event, InboundBuilder, Rooms},
     format::Message,
     matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
-            OwnedEventId, OwnedRoomId, TransactionId,
-        },
+        ruma::{OwnedEventId, OwnedRoomId, TransactionId},
         Client, Room, RoomState,
     },
     outbox::{json::JsonStore, Outbox, Outgoing, Policy},
@@ -51,6 +48,7 @@ const ADMIN_HELP: &str = "🔥 !heating status: broker, endpoint and counters";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("heating_bot");
 
     let mut config: Config =
@@ -90,7 +88,9 @@ async fn main() -> Result<()> {
         places_shown: rules.as_ref().map(|_| slots.len()),
         ..Status::default()
     }));
-    install_message_handler(&bot, room_id.clone(), Arc::clone(&status));
+    inbound(&bot, room_id.clone(), Arc::clone(&status))
+        .start()
+        .await?;
 
     info!("Starting Matrix sync...");
     bot.initial_sync().await;
@@ -306,36 +306,32 @@ async fn delete(room: &Room, event_id: &str) -> bool {
     }
 }
 
-fn install_message_handler(bot: &Bot, room_id: OwnedRoomId, status: SharedStatus) {
-    let bot = bot.clone();
-    bot.client.clone().add_event_handler(
-        move |ev: OriginalSyncRoomMessageEvent, room: Room, encryption: Option<EncryptionInfo>| {
-            let bot = bot.clone();
-            let room_id = room_id.clone();
+/// `!heating status`, in the notification room and in the admin direct chats (the console
+/// passes an admin's command there whatever the room).
+const COMMANDS: Commands = Commands::family(
+    "heating",
+    &[Spec::new("status", "🔥", "broker, endpoint and counters")],
+)
+.case_sensitive()
+.raw_body();
+
+/// What the bot receives: the answer to `!heating status` (and the admin console, which the
+/// pipeline runs).
+fn inbound(bot: &Bot, room_id: OwnedRoomId, status: SharedStatus) -> InboundBuilder {
+    bot.inbound()
+        .commands(COMMANDS)
+        .rooms(Rooms::only([room_id]))
+        .on_command(move |event: Event, command: Command| {
             let status = Arc::clone(&status);
             async move {
-                if ev.sender == bot.user_id || room.state() != RoomState::Joined {
-                    return;
-                }
-                let dispatch = bot.admin.handle(&room, &ev, encryption.as_ref()).await;
-                if dispatch == Dispatch::Handled {
-                    return;
-                }
-                // `!heating status` works in the notification room and in
-                // admin direct chats.
-                if dispatch != Dispatch::AdminDm && room.room_id() != room_id {
-                    return;
-                }
-                let MessageType::Text(text) = &ev.content.msgtype else {
-                    return;
-                };
-                if text.body.trim() == "!heating status" {
+                if command.is("status") && command.rest().is_empty() {
                     let reply = status_message(&status.lock().expect("status lock poisoned"));
-                    send::post(&room, &reply, &SendKey::fresh()).await.ok();
+                    send::post(&event.room, &reply, &SendKey::fresh())
+                        .await
+                        .ok();
                 }
             }
-        },
-    );
+        })
 }
 
 /// The answer to `!heating status`.
@@ -520,7 +516,9 @@ mod tests {
     const ADMIN_DM: &str = "!admin-dm:example.org";
     const ADMIN: &str = "@admin:example.org";
 
-    /// One sync answered with `build`'s rooms (a token of its own each time).
+    /// One sync answered with `build`'s rooms (a token of its own each time; mounted for one
+    /// request, not scoped: wiremock sorts its mocks by priority, and a scoped mock's guard
+    /// would then switch off another one).
     async fn sync_with(
         server: &Homeserver,
         bot: &Bot,
@@ -535,19 +533,22 @@ mod tests {
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )
         .into();
-        let _answer = Mock::given(matchers::method("GET"))
+        Mock::given(matchers::method("GET"))
             .and(matchers::path_regex(r"/sync$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(response))
             .with_priority(1)
             .up_to_n_times(1)
-            .mount_as_scoped(server.server().server())
+            .mount(server.server().server())
             .await;
         bot.client.sync_once(Default::default()).await.unwrap();
     }
 
     /// The bot started, in its room, another room and an admin's direct chat, answering
     /// `!heating status` as `main` does.
-    async fn heating_bot(server: &Homeserver, store: &std::path::Path) -> Bot {
+    async fn heating_bot(
+        server: &Homeserver,
+        store: &std::path::Path,
+    ) -> (Bot, mxbot_common::dispatch::Inbound) {
         let bot = server
             .start_bot(
                 store,
@@ -595,14 +596,14 @@ mod tests {
                 .await;
         }
         let status: SharedStatus = Arc::new(Mutex::new(Status::default()));
-        install_message_handler(&bot, house, status);
-        bot
+        let inbound = inbound(&bot, house, status).start().await.unwrap();
+        (bot, inbound)
     }
 
     /// `events` in `room`, one sync, handled.
     async fn deliver(
         server: &Homeserver,
-        bot: &Bot,
+        (bot, inbound): &(Bot, mxbot_common::dispatch::Inbound),
         room: &str,
         events: Vec<Raw<AnySyncTimelineEvent>>,
     ) {
@@ -612,6 +613,7 @@ mod tests {
                 .add_joined_room(sdk_test::JoinedRoomBuilder::new(&room).add_timeline_bulk(events));
         })
         .await;
+        inbound.settled().await;
     }
 
     fn from(room: &str, sender: &UserId) -> sdk_test::event_factory::EventFactory {
@@ -653,6 +655,7 @@ mod tests {
         let server = Homeserver::new().await;
         let store = std::env::temp_dir().join(format!("heating-inbound-{}", TransactionId::new()));
         let bot = heating_bot(&server, &store).await;
+        let user = bot.0.user_id.clone();
         let alice = user_id!("@alice:example.org");
         let (house, two_days_ago) = (
             from(HOUSE, alice),
@@ -665,7 +668,7 @@ mod tests {
             HOUSE,
             vec![
                 house.text_msg("!heating status").event_id(event_id!("$asked")).into_raw_sync(),
-                from(HOUSE, &bot.user_id).text_msg("!heating status").event_id(event_id!("$own")).into_raw_sync(),
+                from(HOUSE, &user).text_msg("!heating status").event_id(event_id!("$own")).into_raw_sync(),
                 two_days_ago.text_msg("!heating status").event_id(event_id!("$old")).into_raw_sync(),
                 house
                     .text_msg("* !heating status")
@@ -728,6 +731,49 @@ mod tests {
                 (ADMIN_DM.to_owned(), "🤖 test-bot 0.0.0".to_owned()),
             ]
         );
+        let _ = std::fs::remove_dir_all(store);
+    }
+
+    #[tokio::test]
+    async fn a_status_question_the_server_sends_twice_is_answered_once() {
+        let server = Homeserver::new().await;
+        let store = std::env::temp_dir().join(format!("heating-inbound-{}", TransactionId::new()));
+        let bot = heating_bot(&server, &store).await;
+        let asked = || {
+            from(HOUSE, user_id!("@alice:example.org"))
+                .text_msg("!heating status")
+                .event_id(event_id!("$asked"))
+                .into_raw_sync()
+        };
+        deliver(&server, &bot, HOUSE, vec![asked()]).await;
+        deliver(&server, &bot, HOUSE, vec![asked()]).await;
+        assert_eq!(answers(&server).await.len(), 1);
+        let _ = std::fs::remove_dir_all(store);
+    }
+
+    #[tokio::test]
+    async fn status_after_more_than_one_space_or_a_tab_is_answered_too() {
+        let server = Homeserver::new().await;
+        let store = std::env::temp_dir().join(format!("heating-inbound-{}", TransactionId::new()));
+        let bot = heating_bot(&server, &store).await;
+        let alice = from(HOUSE, user_id!("@alice:example.org"));
+        deliver(
+            &server,
+            &bot,
+            HOUSE,
+            vec![
+                alice
+                    .text_msg("!heating  status")
+                    .event_id(event_id!("$spaces"))
+                    .into_raw_sync(),
+                alice
+                    .text_msg("!heating\tstatus")
+                    .event_id(event_id!("$tab"))
+                    .into_raw_sync(),
+            ],
+        )
+        .await;
+        assert_eq!(answers(&server).await.len(), 2);
         let _ = std::fs::remove_dir_all(store);
     }
 }
