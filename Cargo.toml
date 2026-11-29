@@ -20,6 +20,8 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 
 [dev-dependencies]
+# The mock homeserver (mxbot_common::testing) for the outbox tests.
+mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 http-body-util = "0.1"
 rumqttc = { version = "0.25", default-features = false }
 toml = "0.8"

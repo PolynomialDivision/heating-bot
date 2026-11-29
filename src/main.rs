@@ -22,10 +22,11 @@ use mxbot_common::{
         deserialized_responses::EncryptionInfo,
         ruma::{
             events::room::message::{MessageType, OriginalSyncRoomMessageEvent},
-            OwnedEventId, OwnedRoomId,
+            OwnedEventId, OwnedRoomId, TransactionId,
         },
-        Room, RoomState,
+        Client, Room, RoomState,
     },
+    outbox::{json::JsonStore, Outbox, Outgoing, Policy},
     send::{self, SendKey},
     supervise::{report, supervise, Alive},
     Bot,
@@ -39,6 +40,12 @@ use slots::{Rules, Shown, Slots};
 
 /// How often messages whose time ran out are looked for.
 const EXPIRY_CHECK: Duration = Duration::from_secs(60);
+/// How often the outbox is looked at without a new message (a row waiting for the
+/// homeserver, or for the room).
+const OUTBOX_CHECK: Duration = Duration::from_secs(30);
+/// A message not posted within this time is given up: news about the heating is stale by
+/// then.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
 
 const ADMIN_HELP: &str = "🔥 !heating status: broker, endpoint and counters";
 
@@ -61,8 +68,18 @@ async fn main() -> Result<()> {
     }
     let room_id = mxbot_common::rooms::parse_room_id("[heating] room_id", &config.heating.room_id)?;
     let rules = Rules::from_config(&config.heating.replace)?;
-    let slots_path = mxbot_common::config::store_path_from_env().join("heating-messages.json");
+    let store_path = mxbot_common::config::store_path_from_env();
+    let slots_path = store_path.join("heating-messages.json");
     let slots: Slots = mxbot_common::persist::load_json_or_default(&slots_path).await?;
+    // Messages still to post, kept across a restart (and a homeserver that is away).
+    let outbox = Outbox::new(
+        "heating posts",
+        JsonStore::open(store_path.join("heating-outbox.json"))?,
+    )
+    .with_policy(Policy {
+        max_age: Some(STALE_AFTER),
+        ..Policy::default()
+    });
 
     let bot = Bot::builder("heating-bot", env!("CARGO_PKG_VERSION"))
         .admin_help(ADMIN_HELP)
@@ -80,6 +97,8 @@ async fn main() -> Result<()> {
     if bot.client.get_room(&room_id).map(|room| room.state()) != Some(RoomState::Joined) {
         warn!(%room_id, "The bot is not in the configured room yet: invite it there");
     }
+    // A post a stop interrupted goes again, with its transaction ID (posted once).
+    outbox.reconcile().await?;
 
     // Intake only starts after the first sync, so the room is known.
     let (tx, rx) = mpsc::channel(100);
@@ -90,7 +109,7 @@ async fn main() -> Result<()> {
         http::start(&config.http, tx, Arc::clone(&status)).await?;
     }
     let forwarder = Forwarder {
-        bot: bot.clone(),
+        client: bot.client.clone(),
         room_id,
         heating: config.heating,
         status,
@@ -99,6 +118,7 @@ async fn main() -> Result<()> {
         slots_path,
         // For the status file: each message posted or failed.
         posts: report("message posts"),
+        outbox,
     };
     supervise("message forwarder", forwarder.run(rx));
 
@@ -106,9 +126,10 @@ async fn main() -> Result<()> {
 }
 
 /// Posts every MQTT and HTTP message into the configured room, keeping one
-/// message per place (see [`slots`]).
+/// message per place (see [`slots`]). A message goes through the outbox: kept on disk until
+/// it is posted, so a homeserver that is away, or a restart of the bot, loses nothing.
 struct Forwarder {
-    bot: Bot,
+    client: Client,
     room_id: OwnedRoomId,
     heating: HeatingConfig,
     status: SharedStatus,
@@ -116,30 +137,40 @@ struct Forwarder {
     slots: Slots,
     slots_path: PathBuf,
     posts: Alive,
+    outbox: Outbox<JsonStore>,
 }
 
 impl Forwarder {
     async fn run(mut self, mut rx: mpsc::Receiver<Incoming>) {
         let mut expiry = tokio::time::interval(EXPIRY_CHECK);
+        let outbox = self.outbox.clone();
+        self.deliver().await;
         loop {
             tokio::select! {
                 incoming = rx.recv() => match incoming {
                     Some(incoming) => self.forward(incoming).await,
                     None => return,
                 },
+                () = outbox.wait(OUTBOX_CHECK) => self.deliver().await,
                 _ = expiry.tick() => self.expire().await,
             }
         }
     }
 
     fn room(&self) -> Option<Room> {
-        self.bot
-            .client
+        self.client
             .get_room(&self.room_id)
             .filter(|room| room.state() == RoomState::Joined)
     }
 
+    /// Queue `incoming` and post what is due.
     async fn forward(&mut self, incoming: Incoming) {
+        self.queue(incoming).await;
+        self.deliver().await;
+    }
+
+    /// `incoming` into the outbox (its text kept with it, for [`Self::replace`] once posted).
+    async fn queue(&mut self, incoming: Incoming) {
         let source = &incoming.source;
         let prefix = match source {
             Source::Mqtt(topic) if self.heating.show_topic => Some(topic.as_str()),
@@ -152,31 +183,48 @@ impl Forwarder {
             warn!(%source, "Skipping empty or non-UTF-8 message");
             return;
         };
-        let posted = match self.room() {
-            Some(room) => match send::post(&room, &message, &SendKey::fresh()).await {
-                Ok(event_id) => {
-                    info!(%source, %event_id, "Posted message");
-                    self.posts.ok();
-                    self.replace(&room, &text, &event_id).await;
-                    true
-                }
-                Err(e) => {
-                    error!(%source, "Failed to post message: {e}");
-                    self.posts.failed(format!("posting a message failed: {e}"));
-                    false
-                }
-            },
-            None => {
-                error!(%source, room_id = %self.room_id, "Not joined to the configured room: message dropped");
-                self.posts.failed("not joined to the configured room");
-                false
+        // every payload is its own post: a random dedup key
+        let outgoing = Outgoing::new(TransactionId::new().to_string(), &self.room_id, &message)
+            .meta(serde_json::json!({ "source": source.to_string(), "text": text }));
+        if let Err(e) = self.outbox.enqueue(outgoing).await {
+            error!(%source, "Could not keep the message to post: {e:#}");
+            self.posts
+                .failed(format!("keeping a message failed: {e:#}"));
+            self.status.lock().expect("status lock poisoned").failed += 1;
+        }
+    }
+
+    /// Post what is due; a post that waits (the homeserver is away, the bot is not in the
+    /// room yet) stays in the outbox and is tried again.
+    async fn deliver(&mut self) {
+        let round = match self.outbox.deliver(&self.client).await {
+            Ok(round) => round,
+            Err(e) => {
+                error!("The outbox could not be read: {e:#}");
+                self.posts
+                    .failed(format!("reading the outbox failed: {e:#}"));
+                return;
             }
         };
-        let mut status = self.status.lock().expect("status lock poisoned");
-        if posted {
-            status.posted += 1;
-        } else {
-            status.failed += 1;
+        for (row, event_id) in &round.sent {
+            let source = row.meta["source"].as_str().unwrap_or("?");
+            info!(%source, %event_id, "Posted message");
+            self.posts.ok();
+            self.status.lock().expect("status lock poisoned").posted += 1;
+            if let (Some(room), Some(text)) = (self.room(), row.meta["text"].as_str()) {
+                self.replace(&room, text, event_id).await;
+            }
+        }
+        for row in &round.failed {
+            let reason = row.last_error.as_deref().unwrap_or("unknown");
+            error!(room_id = %row.room, "Failed to post message: {reason}");
+            self.posts
+                .failed(format!("posting a message failed: {reason}"));
+            self.status.lock().expect("status lock poisoned").failed += 1;
+        }
+        if let Some(reason) = round.error {
+            self.posts
+                .unavailable(format!("{} message(s) wait: {reason}", round.waiting));
         }
     }
 
@@ -355,5 +403,105 @@ mod tests {
             status_message(&status).to_json(None),
             serde_json::json!({"msgtype": "m.notice", "body": status_text(&status), "m.mentions": {}})
         );
+    }
+
+    // ── The outbox ──────────────────────────────────────────────────────────
+
+    use mxbot_common::{
+        matrix_sdk::{config::RequestConfig, ruma::RoomId},
+        send::Retry,
+        testing::{
+            wiremock::{matchers, Mock, ResponseTemplate},
+            MatrixMockServer,
+        },
+    };
+
+    const ROOM: &str = "!heating:example.org";
+
+    fn forwarder(client: &Client, dir: &std::path::Path) -> Forwarder {
+        let outbox = Outbox::new(
+            "heating posts (test)",
+            JsonStore::open(dir.join("heating-outbox.json")).unwrap(),
+        )
+        .with_policy(Policy {
+            retry: Retry::default().attempts(1),
+            backoff: Duration::ZERO,
+            ..Policy::default()
+        });
+        Forwarder {
+            client: client.clone(),
+            room_id: RoomId::parse(ROOM).unwrap(),
+            heating: HeatingConfig {
+                room_id: ROOM.to_owned(),
+                show_topic: false,
+                replace: Default::default(),
+            },
+            status: Arc::new(Mutex::new(Status::default())),
+            rules: None,
+            slots: Slots::default(),
+            slots_path: dir.join("heating-messages.json"),
+            posts: report("message posts (test)"),
+            outbox,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_payload_while_the_homeserver_is_down_is_posted_when_it_is_back_also_after_a_restart()
+    {
+        let dir = std::env::temp_dir().join(format!("heating-outbox-{}", TransactionId::new()));
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|b| b.request_config(RequestConfig::new().disable_retry()))
+            .build()
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server
+            .sync_joined_room(&client, &RoomId::parse(ROOM).unwrap())
+            .await;
+        let down = Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/send/m\.room\.message/"))
+            .respond_with(ResponseTemplate::new(503).set_body_json(
+                serde_json::json!({ "errcode": "M_UNKNOWN", "error": "restarting" }),
+            ))
+            .mount_as_scoped(server.server())
+            .await;
+
+        let mut before = forwarder(&client, &dir);
+        before
+            .forward(Incoming {
+                source: Source::Http,
+                payload: b"Heating off: window open".to_vec(),
+            })
+            .await;
+        assert_eq!(before.status.lock().unwrap().posted, 0);
+        assert_eq!(before.outbox.backlog().await.unwrap().0, 1);
+        drop(before);
+        drop(down);
+
+        // the bot started again, the homeserver is back
+        server
+            .mock_room_send()
+            .ok(mxbot_common::matrix_sdk::ruma::event_id!("$posted"))
+            .mock_once()
+            .mount()
+            .await;
+        let mut after = forwarder(&client, &dir);
+        after.outbox.reconcile().await.unwrap();
+        after.deliver().await;
+        assert_eq!(after.status.lock().unwrap().posted, 1);
+        assert_eq!(after.outbox.backlog().await.unwrap().0, 0);
+        let sends: Vec<serde_json::Value> = server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().contains("/send/m.room.message/"))
+            .map(|r| serde_json::from_slice(&r.body).unwrap())
+            .collect();
+        assert_eq!(sends.len(), 2, "one failed try, one post");
+        assert_eq!(sends[1]["body"], "Heating off: window open");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
