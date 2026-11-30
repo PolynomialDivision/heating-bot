@@ -564,20 +564,14 @@ mod tests {
             RoomId::parse(ADMIN_DM).unwrap(),
         );
         let admin = UserId::parse(ADMIN).unwrap();
-        let members = sdk_test::event_factory::EventFactory::new().room(&dm);
         sync_with(server, &bot, |builder| {
             builder
                 .add_joined_room(sdk_test::JoinedRoomBuilder::new(&house))
-                .add_joined_room(sdk_test::JoinedRoomBuilder::new(&elsewhere))
-                .add_joined_room(
-                    sdk_test::JoinedRoomBuilder::new(&dm)
-                        .add_state_event(members.member(&bot.user_id).into_raw_sync_state())
-                        .add_state_event(members.member(&admin).into_raw_sync_state())
-                        .set_joined_members_count(2),
-                )
-                .add_global_account_data(members.direct().add_user(admin.clone(), dm.clone()));
+                .add_joined_room(sdk_test::JoinedRoomBuilder::new(&elsewhere));
         })
         .await;
+        // the admin's direct chat, and what the server says about it
+        server.admin_dm(&bot, &dm, &admin).await;
         for (verb, path) in [
             ("GET", r"/state/m\.room\.encryption"),
             ("PUT", r"/send/m\.room\.message/"),
