@@ -501,6 +501,146 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // ── Which message shows which place, across an update ───────────────────
+
+    /// `heating-messages.json` as the image before this one leaves it, every field set: a
+    /// place shown by an open-window message, one by an all-clear whose time ran out, and a
+    /// replaced message whose deletion did not go through.
+    const SLOTS_BEFORE: &str = r#"{
+  "places": {
+    "2nd floor bathroom": {
+      "event_id": "$open2",
+      "expires_at": null
+    },
+    "3rd floor bathroom": {
+      "event_id": "$closed3",
+      "expires_at": 1000
+    }
+  },
+  "to_delete": [
+    "$old1"
+  ]
+}"#;
+
+    const OPEN_2ND: &str =
+        "🥶 In the 2nd floor bathroom a window or door is open. Can someone please close it? 🥶";
+
+    /// A forwarder replacing messages per place, started on the store in `dir`.
+    async fn forwarder_on_store(client: &Client, dir: &std::path::Path) -> Forwarder {
+        let mut forwarder = forwarder(client, dir);
+        forwarder.rules = Rules::from_config(&Default::default()).unwrap();
+        forwarder.slots = mxbot_common::persist::load_json_or_default(&forwarder.slots_path)
+            .await
+            .unwrap();
+        forwarder
+    }
+
+    /// The event IDs the bot asked the server to delete, in order.
+    async fn redacted(server: &MatrixMockServer) -> Vec<String> {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                let path = r.url.path();
+                let rest = path.split("/redact/").nth(1)?;
+                let id = rest.split('/').next()?;
+                Some(id.replace("%24", "$"))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_messages_the_image_before_kept_are_replaced_and_deleted_after_an_update() {
+        // the file is what the image before writes
+        let mut slots = Slots::default();
+        let shown = |id: &str, expires_at| Shown {
+            event_id: id.into(),
+            expires_at,
+        };
+        slots.show("2nd floor bathroom".into(), shown("$old1", None));
+        slots.show("2nd floor bathroom".into(), shown("$open2", None));
+        slots.show("3rd floor bathroom".into(), shown("$closed3", Some(1000)));
+        assert_eq!(serde_json::to_string_pretty(&slots).unwrap(), SLOTS_BEFORE);
+
+        let dir = std::env::temp_dir().join(format!("heating-slots-{}", TransactionId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("heating-messages.json"), SLOTS_BEFORE).unwrap();
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|b| b.request_config(RequestConfig::new().disable_retry()))
+            .build()
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server
+            .sync_joined_room(&client, &RoomId::parse(ROOM).unwrap())
+            .await;
+        server
+            .mock_room_send()
+            .ok(mxbot_common::matrix_sdk::ruma::event_id!("$new2"))
+            .mock_once()
+            .mount()
+            .await;
+        Mock::given(matchers::method("PUT"))
+            .and(matchers::path_regex(r"/redact/"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "event_id": "$r" })),
+            )
+            .mount(server.server())
+            .await;
+
+        let mut forwarder = forwarder_on_store(&client, &dir).await;
+        // the open window again: the message before goes, and the one not deleted yet
+        forwarder
+            .forward(Incoming {
+                source: Source::Http,
+                payload: OPEN_2ND.as_bytes().to_vec(),
+            })
+            .await;
+        assert_eq!(forwarder.status.lock().unwrap().posted, 1);
+        assert_eq!(redacted(&server).await, ["$old1", "$open2"]);
+        // the all-clear's time ran out long ago
+        forwarder.expire().await;
+        assert_eq!(redacted(&server).await, ["$old1", "$open2", "$closed3"]);
+        assert_eq!(forwarder.status.lock().unwrap().places_shown, Some(1));
+        drop(forwarder);
+
+        let file: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("heating-messages.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            file,
+            serde_json::json!({
+                "places": { "2nd floor bathroom": { "event_id": "$new2", "expires_at": null } }
+            })
+        );
+
+        // a restart: nothing is deleted twice, the new message is the one to replace
+        let mut again = forwarder_on_store(&client, &dir).await;
+        again.expire().await;
+        assert_eq!(redacted(&server).await.len(), 3);
+        server
+            .mock_room_send()
+            .ok(mxbot_common::matrix_sdk::ruma::event_id!("$new3"))
+            .mount()
+            .await;
+        again
+            .forward(Incoming {
+                source: Source::Http,
+                payload: OPEN_2ND.as_bytes().to_vec(),
+            })
+            .await;
+        assert_eq!(
+            redacted(&server).await,
+            ["$old1", "$open2", "$closed3", "$new2"]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     // ── What reaches `!heating status` ──────────────────────────────────────
 
     use mxbot_common::{
