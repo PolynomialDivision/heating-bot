@@ -65,8 +65,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /heating-bot /usr/local/bin/heating-bot
 
-# Built-in MQTT broker Home Assistant connects to.
-EXPOSE 8765 1883
+# The HTTP endpoint Home Assistant posts to (the MQTT broker is gone).
+EXPOSE 8765
 
 VOLUME /app/store
 VOLUME /app/config
