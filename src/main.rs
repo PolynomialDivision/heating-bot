@@ -9,7 +9,6 @@ mod message;
 mod slots;
 
 use std::{
-    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -24,6 +23,7 @@ use mxbot_common::{
         Client, Room, RoomState,
     },
     outbox::{json::JsonStore, Outbox, Outgoing, Policy},
+    persist::{IfDamaged, JsonFile, NotSaved},
     send::{self, SendKey},
     supervise::{report, supervise, Alive},
     Bot,
@@ -67,8 +67,9 @@ async fn main() -> Result<()> {
     let room_id = mxbot_common::rooms::parse_room_id("[heating] room_id", &config.heating.room_id)?;
     let rules = Rules::from_config(&config.heating.replace)?;
     let store_path = mxbot_common::config::store_path_from_env();
-    let slots_path = store_path.join("heating-messages.json");
-    let slots: Slots = mxbot_common::persist::load_json_or_default(&slots_path).await?;
+    // A damaged file stops the start: the bot would leave old messages behind.
+    let slots: JsonFile<Slots> =
+        JsonFile::open(store_path.join("heating-messages.json"), IfDamaged::Fail).await?;
     // Messages still to post, kept across a restart (and a homeserver that is away).
     let outbox = Outbox::new(
         "heating posts",
@@ -85,7 +86,7 @@ async fn main() -> Result<()> {
         .await?;
 
     let status: SharedStatus = Arc::new(Mutex::new(Status {
-        places_shown: rules.as_ref().map(|_| slots.len()),
+        places_shown: rules.as_ref().map(|_| slots.read(Slots::len)),
         ..Status::default()
     }));
     inbound(&bot, room_id.clone(), Arc::clone(&status))
@@ -115,7 +116,6 @@ async fn main() -> Result<()> {
         status,
         rules,
         slots,
-        slots_path,
         // For the status file: each message posted or failed.
         posts: report("message posts"),
         outbox,
@@ -134,8 +134,7 @@ struct Forwarder {
     heating: HeatingConfig,
     status: SharedStatus,
     rules: Option<Rules>,
-    slots: Slots,
-    slots_path: PathBuf,
+    slots: JsonFile<Slots>,
     posts: Alive,
     outbox: Outbox<JsonStore>,
 }
@@ -242,42 +241,53 @@ impl Forwarder {
             event_id: event_id.to_string(),
             expires_at: rules.expires_at(text, SystemTime::now()),
         };
-        self.slots.show(place, shown);
+        self.slots
+            .change(|slots| slots.show(place, shown))
+            .await
+            .unwrap_or_else(NotSaved::logged);
         self.delete_pending(room).await;
-        self.save().await;
+        self.count_shown();
     }
 
     /// Delete the all-clear messages whose time ran out, and what could not be deleted before.
     async fn expire(&mut self) {
-        let expired = self.slots.take_expired(SystemTime::now());
-        if expired.is_empty() && self.slots.to_delete().is_empty() {
+        let now = SystemTime::now();
+        let expired = self
+            .slots
+            .change(|slots| slots.take_expired(now))
+            .await
+            .unwrap_or_else(NotSaved::logged);
+        if expired.is_empty() && self.slots.read(Slots::to_delete).is_empty() {
             return;
         }
         if let Some(room) = self.room() {
             self.delete_pending(&room).await;
         }
-        self.save().await;
+        self.count_shown();
     }
 
     /// Delete the messages still to delete; each stays in the list until its deletion went
     /// through, and is tried again at the next expiry check.
     async fn delete_pending(&mut self, room: &Room) {
-        for event_id in self.slots.to_delete() {
+        let mut done = Vec::new();
+        for event_id in self.slots.read(Slots::to_delete) {
             if delete(room, &event_id).await {
-                self.slots.deleted(&event_id);
+                done.push(event_id);
             }
+        }
+        if !done.is_empty() {
+            self.slots
+                .change(|slots| done.iter().for_each(|id| slots.deleted(id)))
+                .await
+                .unwrap_or_else(NotSaved::logged);
         }
     }
 
-    async fn save(&self) {
-        if let Err(e) = mxbot_common::persist::save_json_atomic(&self.slots_path, &self.slots).await
-        {
-            error!("Could not save which message shows which place: {e:#}");
-        }
+    fn count_shown(&self) {
         self.status
             .lock()
             .expect("status lock poisoned")
-            .places_shown = Some(self.slots.len());
+            .places_shown = Some(self.slots.read(Slots::len));
     }
 }
 
@@ -414,7 +424,7 @@ mod tests {
 
     const ROOM: &str = "!heating:example.org";
 
-    fn forwarder(client: &Client, dir: &std::path::Path) -> Forwarder {
+    async fn forwarder(client: &Client, dir: &std::path::Path) -> Forwarder {
         let outbox = Outbox::new(
             "heating posts (test)",
             JsonStore::open(dir.join("heating-outbox.json")).unwrap(),
@@ -434,8 +444,9 @@ mod tests {
             },
             status: Arc::new(Mutex::new(Status::default())),
             rules: None,
-            slots: Slots::default(),
-            slots_path: dir.join("heating-messages.json"),
+            slots: JsonFile::open(dir.join("heating-messages.json"), IfDamaged::Fail)
+                .await
+                .unwrap(),
             posts: report("message posts (test)"),
             outbox,
         }
@@ -463,7 +474,7 @@ mod tests {
             .mount_as_scoped(server.server())
             .await;
 
-        let mut before = forwarder(&client, &dir);
+        let mut before = forwarder(&client, &dir).await;
         before
             .forward(Incoming {
                 source: Source::Http,
@@ -482,7 +493,7 @@ mod tests {
             .mock_once()
             .mount()
             .await;
-        let mut after = forwarder(&client, &dir);
+        let mut after = forwarder(&client, &dir).await;
         after.outbox.reconcile().await.unwrap();
         after.deliver().await;
         assert_eq!(after.status.lock().unwrap().posted, 1);
@@ -527,11 +538,8 @@ mod tests {
 
     /// A forwarder replacing messages per place, started on the store in `dir`.
     async fn forwarder_on_store(client: &Client, dir: &std::path::Path) -> Forwarder {
-        let mut forwarder = forwarder(client, dir);
+        let mut forwarder = forwarder(client, dir).await;
         forwarder.rules = Rules::from_config(&Default::default()).unwrap();
-        forwarder.slots = mxbot_common::persist::load_json_or_default(&forwarder.slots_path)
-            .await
-            .unwrap();
         forwarder
     }
 
