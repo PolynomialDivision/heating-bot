@@ -1,7 +1,6 @@
-//! HTTP endpoint Home Assistant can post notifications to (`rest_command`),
-//! as an alternative to MQTT.
+//! HTTP endpoint Home Assistant posts notifications to (`rest_command`).
 //!
-//! Route: `POST /message` with the same body as an MQTT payload: JSON
+//! Route: `POST /message` with a body of JSON
 //! `{"message": "...", "title": "..."}` or plain text. If a token is
 //! configured, `Authorization: Bearer <token>` is required; without one the
 //! endpoint is open (internal network only).

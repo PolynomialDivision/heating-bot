@@ -1,4 +1,4 @@
-//! What the MQTT broker and the HTTP endpoint hand to the Matrix forwarder.
+//! What the HTTP endpoint hands to the Matrix forwarder.
 
 use std::{
     fmt,
@@ -9,8 +9,6 @@ use std::{
 
 /// Where a message came from.
 pub enum Source {
-    /// Published by an MQTT client on this topic.
-    Mqtt(String),
     /// Posted to the HTTP endpoint.
     Http,
 }
@@ -18,7 +16,6 @@ pub enum Source {
 impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Source::Mqtt(topic) => write!(f, "mqtt:{topic}"),
             Source::Http => f.write_str("http"),
         }
     }
@@ -33,7 +30,6 @@ pub struct Incoming {
 /// Counters shown by `!heating status`.
 #[derive(Default)]
 pub struct Status {
-    pub mqtt_listen: Option<SocketAddr>,
     pub http_listen: Option<SocketAddr>,
     pub received: u64,
     pub posted: u64,

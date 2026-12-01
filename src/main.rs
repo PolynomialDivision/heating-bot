@@ -1,7 +1,5 @@
-//! heating-bot: Home Assistant → MQTT (built-in broker) or HTTP POST →
-//! (encrypted) Matrix group chat.
+//! heating-bot: Home Assistant → HTTP POST → (encrypted) Matrix group chat.
 
-mod broker;
 mod config;
 mod http;
 mod intake;
@@ -31,8 +29,8 @@ use mxbot_common::{
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
-use config::{Config, HeatingConfig};
-use intake::{Incoming, SharedStatus, Source, Status};
+use config::Config;
+use intake::{Incoming, SharedStatus, Status};
 use slots::{Rules, Shown, Slots};
 
 /// How often messages whose time ran out are looked for.
@@ -53,15 +51,11 @@ async fn main() -> Result<()> {
 
     let mut config: Config =
         mxbot_common::config::load_toml(&mxbot_common::config::config_path_from_args())?;
-    if config.mqtt.enabled {
-        config.mqtt.apply_env_overrides();
-        config.mqtt.validate()?;
-    }
     if config.http.enabled {
         config.http.apply_env_overrides();
         config.http.validate()?;
     }
-    if !config.mqtt.enabled && !config.http.enabled {
+    if !config.http.enabled {
         bail!("Both [mqtt] and [http] are disabled. Enable at least one");
     }
     let room_id = mxbot_common::rooms::parse_room_id("[heating] room_id", &config.heating.room_id)?;
@@ -103,16 +97,12 @@ async fn main() -> Result<()> {
 
     // Intake only starts after the first sync, so the room is known.
     let (tx, rx) = mpsc::channel(100);
-    if config.mqtt.enabled {
-        broker::start(&config.mqtt, tx.clone(), Arc::clone(&status))?;
-    }
     if config.http.enabled {
         http::start(&config.http, tx, Arc::clone(&status)).await?;
     }
     let forwarder = Forwarder {
         client: bot.client.clone(),
         room_id,
-        heating: config.heating,
         status,
         rules,
         slots,
@@ -125,13 +115,12 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// Posts every MQTT and HTTP message into the configured room, keeping one
+/// Posts every HTTP message into the configured room, keeping one
 /// message per place (see [`slots`]). A message goes through the outbox: kept on disk until
 /// it is posted, so a homeserver that is away, or a restart of the bot, loses nothing.
 struct Forwarder {
     client: Client,
     room_id: OwnedRoomId,
-    heating: HeatingConfig,
     status: SharedStatus,
     rules: Option<Rules>,
     slots: JsonFile<Slots>,
@@ -171,10 +160,8 @@ impl Forwarder {
     /// `incoming` into the outbox (its text kept with it, for [`Self::replace`] once posted).
     async fn queue(&mut self, incoming: Incoming) {
         let source = &incoming.source;
-        let prefix = match source {
-            Source::Mqtt(topic) if self.heating.show_topic => Some(topic.as_str()),
-            _ => None,
-        };
+        // the MQTT topic was the only prefix
+        let prefix = None;
         let (Some(text), Some(message)) = (
             message::render(&incoming.payload, prefix),
             message::message(&incoming.payload, prefix),
@@ -359,7 +346,8 @@ fn status_text(status: &Status) -> String {
         addr.map(|addr| format!("listening on {addr}"))
             .unwrap_or_else(|| off.to_owned())
     };
-    let broker = listening(status.mqtt_listen, "disabled");
+    // the broker is gone; the line stays as it read without one
+    let broker = "disabled";
     let http = listening(status.http_listen, "disabled");
     format!(
         "🔥 heating-bot\n📡 MQTT broker: {broker}\n🌐 HTTP endpoint: {http}\n📨 Messages: {} received, {} posted, {} failed\n🕒 Last message: {last}\n🧹 {}",
@@ -376,6 +364,7 @@ fn status_text(status: &Status) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intake::Source;
 
     #[test]
     fn status_shows_broker_and_counters() {
@@ -385,7 +374,6 @@ mod tests {
         assert!(text.contains("Last message: never"));
 
         let status = Status {
-            mqtt_listen: Some("0.0.0.0:1883".parse().unwrap()),
             http_listen: Some("0.0.0.0:8765".parse().unwrap()),
             received: 3,
             posted: 2,
@@ -394,7 +382,6 @@ mod tests {
             places_shown: Some(2),
         };
         let text = status_text(&status);
-        assert!(text.contains("listening on 0.0.0.0:1883"));
         assert!(text.contains("HTTP endpoint: listening on 0.0.0.0:8765"));
         assert!(text.contains("3 received, 2 posted, 1 failed"));
         assert!(text.contains("0 min ago"));
@@ -437,11 +424,6 @@ mod tests {
         Forwarder {
             client: client.clone(),
             room_id: RoomId::parse(ROOM).unwrap(),
-            heating: HeatingConfig {
-                room_id: ROOM.to_owned(),
-                show_topic: false,
-                replace: Default::default(),
-            },
             status: Arc::new(Mutex::new(Status::default())),
             rules: None,
             slots: JsonFile::open(dir.join("heating-messages.json"), IfDamaged::Fail)

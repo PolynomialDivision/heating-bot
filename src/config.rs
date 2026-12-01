@@ -10,75 +10,8 @@ pub struct Config {
     #[serde(default)]
     pub security: SecurityConfig,
     #[serde(default)]
-    pub mqtt: MqttConfig,
-    #[serde(default)]
     pub http: HttpConfig,
     pub heating: HeatingConfig,
-}
-
-/// The built-in MQTT broker Home Assistant can connect to: `[mqtt]`.
-/// Off unless `enabled = true`.
-#[derive(Deserialize, Clone)]
-pub struct MqttConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Address the broker listens on (MQTT 3.1.1, plain TCP).
-    #[serde(default = "default_listen")]
-    pub listen: SocketAddr,
-    /// Credentials Home Assistant must use; required when enabled.
-    #[serde(default)]
-    pub username: String,
-    /// May instead be set via `MQTT_PASSWORD`.
-    #[serde(default)]
-    pub password: String,
-    /// Topic filters whose messages are posted (`+` / `#` wildcards allowed).
-    #[serde(default = "default_topics")]
-    pub topics: Vec<String>,
-    /// Largest accepted message, in bytes.
-    #[serde(default = "default_max_payload_bytes")]
-    pub max_payload_bytes: usize,
-}
-
-impl Default for MqttConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            listen: default_listen(),
-            username: String::new(),
-            password: String::new(),
-            topics: default_topics(),
-            max_payload_bytes: default_max_payload_bytes(),
-        }
-    }
-}
-
-impl MqttConfig {
-    /// Apply the `MQTT_PASSWORD` environment override.
-    pub fn apply_env_overrides(&mut self) {
-        if let Ok(password) = std::env::var("MQTT_PASSWORD") {
-            if !password.is_empty() {
-                self.password = password;
-            }
-        }
-    }
-
-    /// The broker must never run open: an MQTT broker without credentials
-    /// accepts every client.
-    pub fn validate(&self) -> Result<()> {
-        if self.username.trim().is_empty() {
-            bail!("[mqtt] username must not be empty");
-        }
-        if self.password.len() < 12 {
-            bail!("[mqtt] password (or MQTT_PASSWORD) must be at least 12 characters");
-        }
-        if self.password.starts_with("CHANGE-ME") {
-            bail!("[mqtt] password is still the placeholder from config.toml.example");
-        }
-        if self.topics.is_empty() {
-            bail!("[mqtt] topics must list at least one topic filter");
-        }
-        Ok(())
-    }
 }
 
 /// The HTTP endpoint (`POST /message`) Home Assistant posts to: `[http]`.
@@ -147,8 +80,10 @@ impl HttpConfig {
 pub struct HeatingConfig {
     /// Matrix room (group chat) the notifications are posted to.
     pub room_id: String,
-    /// Prefix every message with the MQTT topic it came from.
+    /// Prefixed every message with the MQTT topic it came from, while the bot had its MQTT
+    /// broker. Still read, so a config that sets it loads as before; nothing uses it.
     #[serde(default)]
+    #[allow(dead_code)]
     pub show_topic: bool,
     #[serde(default)]
     pub replace: ReplaceConfig,
@@ -196,20 +131,12 @@ fn default_resolved_minutes() -> u64 {
     30
 }
 
-fn default_listen() -> SocketAddr {
-    SocketAddr::from(([0, 0, 0, 0], 1883))
-}
-
 fn default_true() -> bool {
     true
 }
 
 fn default_http_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8765))
-}
-
-fn default_topics() -> Vec<String> {
-    vec!["heating/#".to_owned()]
 }
 
 fn default_max_payload_bytes() -> usize {
@@ -239,23 +166,17 @@ room_id = "!room:matrix.org"
         assert!(config.http.token.is_empty());
         assert_eq!(config.http.max_body_bytes, 65536);
         assert!(config.http.validate().is_ok());
-        assert!(!config.mqtt.enabled);
-        assert_eq!(config.mqtt.listen, "0.0.0.0:1883".parse().unwrap());
-        assert_eq!(config.mqtt.topics, ["heating/#"]);
         assert!(!config.heating.show_topic);
         assert!(config.heating.replace.enabled);
         assert_eq!(config.heating.replace.resolved_minutes, 30);
     }
 
     #[test]
-    fn example_config_is_http_only_and_its_mqtt_placeholder_is_rejected() {
+    fn example_config_is_http_only() {
         let config: Config = toml::from_str(include_str!("../config.toml.example")).unwrap();
         assert!(config.security.admins().is_ok());
         assert!(config.http.enabled);
         assert!(config.http.validate().is_ok());
-        assert!(!config.mqtt.enabled);
-        let error = config.mqtt.validate().unwrap_err();
-        assert!(error.to_string().contains("placeholder"));
         // What the example documents is what applies without it.
         let replace = config.heating.replace;
         assert_eq!(replace.key_pattern, default_key_pattern());
@@ -277,21 +198,14 @@ room_id = "!room:matrix.org"
         assert!(http.validate().is_ok());
     }
 
+    /// A config from when the bot had an MQTT broker still loads; the bot takes HTTP only.
     #[test]
-    fn broker_refuses_to_run_without_real_credentials() {
+    fn a_config_with_the_old_mqtt_section_still_loads() {
         let config: Config = toml::from_str(&format!(
-            "{MINIMAL}\n[mqtt]\nenabled = true\nusername = \"homeassistant\"\npassword = \"a-long-enough-secret\"\n"
+            "{MINIMAL}\n[mqtt]\nenabled = false\nlisten = \"0.0.0.0:1883\"\n"
         ))
         .unwrap();
-        let mut mqtt = config.mqtt;
-        assert!(mqtt.enabled);
-        assert!(mqtt.validate().is_ok());
-        mqtt.password = "short".into();
-        assert!(mqtt.validate().is_err());
-        mqtt.password = String::new();
-        assert!(mqtt.validate().is_err());
-        mqtt.password = "a-long-enough-secret".into();
-        mqtt.username = " ".into();
-        assert!(mqtt.validate().is_err());
+        assert!(config.http.enabled);
+        assert!(!config.heating.show_topic);
     }
 }

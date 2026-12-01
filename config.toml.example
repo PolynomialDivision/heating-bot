@@ -1,4 +1,4 @@
-# heating-bot: Home Assistant → HTTP POST (or MQTT) → encrypted Matrix group chat.
+# heating-bot: Home Assistant → HTTP POST → encrypted Matrix group chat.
 #
 # Home Assistant posts to the bot's HTTP endpoint (configuration.yaml):
 #
@@ -31,32 +31,9 @@ listen = "0.0.0.0:8765"
 # Largest accepted request body, in bytes.
 max_body_bytes = 65536
 
-[mqtt]
-# Built-in MQTT broker as an alternative way in; off by default.
-# When enabled, Home Assistant's MQTT integration connects to this host
-# (port 1883, protocol 3.1.1, the credentials below) and sends with:
-#
-#   action: mqtt.publish
-#   data:
-#     topic: heating/notify
-#     payload: '{"title": "Heizung", "message": "Wohnzimmer unter 18 °C"}'
-enabled = false
-# Where the broker listens (plain TCP, keep it on your LAN).
-listen = "0.0.0.0:1883"
-# Credentials Home Assistant must use. Required when enabled; the password
-# needs at least 12 characters and may come from MQTT_PASSWORD instead.
-username = "homeassistant"
-password = "CHANGE-ME-long-random-secret"
-# Topic filters whose messages are posted (+ and # wildcards allowed).
-topics = ["heating/#"]
-# Largest accepted message, in bytes.
-max_payload_bytes = 65536
-
 [heating]
 # The (encrypted) group chat to post into. Invite the bot there first.
 room_id = "!YOUR_ROOM_ID:matrix.org"
-# Prefix each MQTT message with its topic.
-show_topic = false
 
 # One message per place: a new message about a place (read from the text)
 # deletes the one before about it, so the chat shows how each place is now.
@@ -97,7 +74,7 @@ allowed_rooms = ["!REPLACE_ME:example.org"]
 
 # Users allowed to run admin commands, privately in a
 # direct chat with the bot (send !admin there for help, !heating status for
-# the MQTT broker / HTTP endpoint).
+# the HTTP endpoint).
 admin_users = ["@you:matrix.org"]
 
 # Which devices receive room keys:

@@ -12,7 +12,6 @@ anyhow = "1"
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
 mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common" }
 regex = "1"
-rumqttd = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 subtle = "2"
@@ -23,7 +22,6 @@ tracing = "0.1"
 # The mock homeserver (mxbot_common::testing) for the outbox tests.
 mxbot-common = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["testing"] }
 http-body-util = "0.1"
-rumqttc = { version = "0.25", default-features = false }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 

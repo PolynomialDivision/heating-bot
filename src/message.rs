@@ -1,4 +1,4 @@
-//! Turning MQTT payloads and HTTP bodies from Home Assistant into chat
+//! Turning HTTP bodies from Home Assistant into chat
 //! messages.
 //!
 //! Accepted payloads:
@@ -21,7 +21,7 @@ struct Notification {
 }
 
 /// The chat text for one message, or `None` if there is nothing to post
-/// (empty or not UTF-8). `prefix` (the MQTT topic with `show_topic`) is put
+/// (empty or not UTF-8). `prefix` (once the MQTT topic) is put
 /// in front of the text.
 pub fn render(payload: &[u8], prefix: Option<&str>) -> Option<String> {
     let raw = std::str::from_utf8(payload).ok()?.trim();
